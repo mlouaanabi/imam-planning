@@ -1,0 +1,594 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Download, Save, Calendar as CalendarIcon, Trash2, Printer, Upload,
+  Sun, Moon, Copy, Clock, Share2, CloudUpload, CloudDownload, Smartphone
+} from "lucide-react";
+import { supabase } from "./lib/supabase";
+
+/* ---------- Types ---------- */
+type Cell = { text: string; color?: string };
+type DayData = { [time: string]: Cell };
+type DataMap = { [dayIndex: number]: DayData };
+
+/* ---------- Utils ---------- */
+function toMinutes(hhmm: string) { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; }
+function toHHMM(minutes: number) { const h = Math.floor(minutes / 60); const m = minutes % 60; return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`; }
+
+/* ---------- Constantes ---------- */
+const DAYS = ["Lundi","Mardi","Mercredi","Jeudi","Vendredi","Samedi","Dimanche"];
+
+// Jours de repos : Lundi (0) et Dimanche (6)
+const REST_DAYS = new Set<number>([0, 6]);
+const isRestDay = (i: number) => REST_DAYS.has(i);
+
+const DEFAULTS = { ete: { start: "04:00", end: "22:30" }, hiver: { start: "05:00", end: "21:30" } };
+const STORAGE_KEY = "imam_schedule_v2";
+
+/* Déclencheurs “prière” → rouge auto */
+const PRAYER_WORDS = ["fajr","dhuhr","dohr","zuhr","asr","maghrib","maghreb","isha","‘isha","icha","jumu","joumoua","jumu'ah","joumou'a"];
+
+/* Palette manuelle */
+const COLOR_PALETTE = [
+  { name: "Aucune", value: "" },
+  { name: "Rouge",  value: "red" },
+  { name: "Bleu",   value: "blue" },
+  { name: "Vert",   value: "green" },
+  { name: "Jaune",  value: "yellow" },
+  { name: "Violet", value: "purple" },
+  { name: "Gris",   value: "gray" },
+  { name: "Orange", value: "orange" },
+] as const;
+
+/* Couleurs (inline) – fiables partout */
+const CELL_STYLE: Record<string, { bg: string; border: string }> = {
+  red:    { bg: "#fef2f2", border: "#f87171" },
+  blue:   { bg: "#eff6ff", border: "#60a5fa" },
+  green:  { bg: "#f0fdf4", border: "#34d399" },
+  yellow: { bg: "#fefce8", border: "#facc15" },
+  purple: { bg: "#faf5ff", border: "#a78bfa" },
+  gray:   { bg: "#f9fafb", border: "#9ca3af" },
+  orange: { bg: "#fff7ed", border: "#fb923c" },
+};
+const SWATCH: Record<string,string> = {
+  red: "#ef4444", blue: "#3b82f6", green: "#22c55e", yellow: "#eab308",
+  purple: "#a855f7", gray: "#9ca3af", orange: "#f97316",
+};
+
+export default function App() {
+  const [imamName, setImamName] = useState("Imam Abdelhakim");
+  const [isEte, setIsEte] = useState(true);
+  const [start, setStart] = useState(DEFAULTS.ete.start);
+  const [end, setEnd] = useState(DEFAULTS.ete.end);
+  const [interval, setInterval] = useState(30);
+  const [data, setData] = useState<DataMap>({});
+
+  const [activeCell, setActiveCell] = useState<{ day: number; time: string } | null>(null);
+  const [cellText, setCellText] = useState("");
+  const [cellColor, setCellColor] = useState<string>("");
+
+  const [isMobileView, setIsMobileView] = useState<boolean>(false);
+  const [dayMobile, setDayMobile] = useState<number>(0);
+  const [autoPrayerRed, setAutoPrayerRed] = useState<boolean>(true);
+  const [readOnly, setReadOnly] = useState<boolean>(false);
+
+  // Légende + couleur par défaut (verrou)
+  const [defaultColor, setDefaultColor] = useState<string>("red");
+  const [lockDefaultColor, setLockDefaultColor] = useState<boolean>(false);
+
+  // Cloud (optionnel)
+  const [planId, setPlanId] = useState<string>("");
+  const [cloudStatus, setCloudStatus] = useState<string>("");
+
+  /* Chargement local */
+  useEffect(() => {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        setImamName(parsed.imamName ?? "Imam Abdelhakim");
+        setIsEte(parsed.isEte ?? true);
+        setStart(parsed.start ?? (parsed.isEte ? DEFAULTS.ete.start : DEFAULTS.hiver.start));
+        setEnd(parsed.end ?? (parsed.isEte ? DEFAULTS.ete.end : DEFAULTS.hiver.end));
+        setInterval(parsed.interval ?? 30);
+        // migration vers {text,color}
+        const migrated: DataMap = {};
+        Object.keys(parsed.data ?? {}).forEach((k) => {
+          const di = Number(k); migrated[di] = {};
+          const day = parsed.data[k] || {};
+          Object.keys(day).forEach((time) => {
+            const v = day[time]; migrated[di][time] = typeof v === "string" ? { text: v } : v;
+          });
+        });
+        setData(migrated);
+        setPlanId(parsed.planId ?? "");
+        setDefaultColor(parsed.defaultColor ?? "red");
+        setLockDefaultColor(parsed.lockDefaultColor ?? false);
+      } catch {}
+    }
+    if (window.innerWidth < 768) setIsMobileView(true);
+  }, []);
+
+  /* Appliquer saison */
+  useEffect(() => {
+    if (isEte) { setStart(DEFAULTS.ete.start); setEnd(DEFAULTS.ete.end); }
+    else { setStart(DEFAULTS.hiver.start); setEnd(DEFAULTS.hiver.end); }
+  }, [isEte]);
+
+  /* Autosave */
+  useEffect(() => {
+    const payload = { imamName, isEte, start, end, interval, data, planId, defaultColor, lockDefaultColor };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  }, [imamName, isEte, start, end, interval, data, planId, defaultColor, lockDefaultColor]);
+
+  /* Créneaux horaires */
+  const times = useMemo(() => {
+    const out: string[] = []; let t = toMinutes(start); const endMin = toMinutes(end);
+    while (t <= endMin) { out.push(toHHMM(t)); t += interval; } return out;
+  }, [start, end, interval]);
+
+  /* Édition cellule */
+  function openCell(day: number, time: string) {
+    if (readOnly) return;
+    if (isRestDay(day)) return; // pas d'édition sur jour de repos
+    setActiveCell({ day, time });
+    const existing = data?.[day]?.[time];
+    setCellText(existing?.text ?? "");
+    setCellColor(existing?.color ?? (lockDefaultColor ? defaultColor : ""));
+  }
+  function saveCell() {
+    if (!activeCell) return;
+    const { day, time } = activeCell;
+    setData(prev => {
+      const dayObj: DayData = { ...(prev[day] || {}) };
+      const trimmed = cellText.trim();
+      if (trimmed.length > 0) dayObj[time] = { text: trimmed, color: cellColor || undefined };
+      else delete dayObj[time];
+      return { ...prev, [day]: dayObj };
+    });
+    setActiveCell(null); setCellText(""); setCellColor("");
+  }
+  function clearDay(day: number) { if (!readOnly && !isRestDay(day)) setData(prev => ({ ...prev, [day]: {} })); }
+  function duplicateDay(from: number, to: number) { if (!readOnly && !isRestDay(from) && !isRestDay(to)) setData(prev => ({ ...prev, [to]: { ...(prev[from] || {}) } })); }
+  function clearAll() { if (readOnly) return; if (!confirm("Vider tout l'emploi du temps ?")) return; setData({}); }
+
+  /* Info boutons */
+  function saveLocal() { alert("Déjà enregistré automatiquement 😉"); }
+  function loadLocal() {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return alert("Aucune sauvegarde locale trouvée.");
+    try {
+      const parsed = JSON.parse(raw);
+      setImamName(parsed.imamName ?? ""); setIsEte(parsed.isEte ?? true);
+      setStart(parsed.start ?? start); setEnd(parsed.end ?? end);
+      setInterval(parsed.interval ?? interval); setData(parsed.data ?? {});
+      setPlanId(parsed.planId ?? "");
+      setDefaultColor(parsed.defaultColor ?? "red");
+      setLockDefaultColor(parsed.lockDefaultColor ?? false);
+      alert("Planning chargé (local).");
+    } catch { alert("Erreur de chargement."); }
+  }
+
+  /* Import / Export JSON */
+  function exportJSON() {
+    const payload = { imamName, isEte, start, end, interval, data, planId, defaultColor, lockDefaultColor };
+    const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "planning_imam.json"; document.body.appendChild(a); a.click();
+    document.body.removeChild(a); URL.revokeObjectURL(url);
+  }
+  async function importJSON() {
+    const input = document.createElement("input");
+    input.type = "file"; input.accept = "application/json";
+    input.onchange = async () => {
+      const file = input.files?.[0]; if (!file) return;
+      const text = await file.text();
+      try {
+        const parsed = JSON.parse(text);
+        setImamName(parsed.imamName ?? ""); setIsEte(parsed.isEte ?? true);
+        setStart(parsed.start ?? start); setEnd(parsed.end ?? end);
+        setInterval(parsed.interval ?? interval); setData(parsed.data ?? {});
+        setPlanId(parsed.planId ?? "");
+        setDefaultColor(parsed.defaultColor ?? "red");
+        setLockDefaultColor(parsed.lockDefaultColor ?? false);
+        alert("Import JSON réussi ✅");
+      } catch { alert("Fichier invalide."); }
+    };
+    input.click();
+  }
+
+  /* Export CSV / Impression */
+  function exportCSV() {
+    const rows: string[] = []; rows.push(["Jour","Heure","Tâche","Couleur"].join(","));
+    DAYS.forEach((d, di) => {
+      const dayData = data[di] || {};
+      Object.keys(dayData).sort().forEach(time => {
+        const cell = dayData[time];
+        const txt = (cell.text || "").replaceAll("\n"," ").replaceAll(",", ";");
+        rows.push([d, time, `"${txt}"`, cell.color || ""].join(","));
+      });
+    });
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob); const a = document.createElement("a");
+    a.href = url; a.download = `planning_imam_${isEte ? "ete" : "hiver"}.csv`; document.body.appendChild(a); a.click();
+    document.body.removeChild(a); URL.revokeObjectURL(url);
+  }
+  function printView() { window.print(); }
+
+  /* Prière ? + styles */
+  function isPrayer(text: string) { const t = text.toLowerCase(); return PRAYER_WORDS.some(w => t.includes(w)); }
+  function baseCellClass(hasText: boolean) {
+    return "h-14 rounded-2xl border bg-white shadow-sm p-2 text-sm overflow-hidden cursor-pointer hover:border-slate-400 transition-colors print:h-10 print:rounded-md " +
+      (hasText ? "border-slate-400" : "border-slate-200");
+  }
+  function cellStyle(cell?: Cell): React.CSSProperties {
+    if (!cell || !cell.text) return {};
+    if (autoPrayerRed && isPrayer(cell.text)) return { backgroundColor: CELL_STYLE.red.bg, borderColor: CELL_STYLE.red.border };
+    if (cell.color && CELL_STYLE[cell.color]) { const c = CELL_STYLE[cell.color]; return { backgroundColor: c.bg, borderColor: c.border }; }
+    return {};
+  }
+
+  /* Cloud (facultatif) */
+  async function saveToCloud() {
+    if (!supabase) { setCloudStatus("Config Supabase manquante (.env)"); return; }
+    setCloudStatus("Sauvegarde en cours…");
+    const id = planId || crypto.randomUUID();
+    const payload = { imamName, isEte, start, end, interval, data, defaultColor, lockDefaultColor };
+    const { error } = await supabase.from("plans").upsert({ id, content: payload, updated_at: new Date().toISOString() });
+    if (error) { setCloudStatus("Erreur: " + error.message); return; }
+    setPlanId(id);
+    setCloudStatus("En ligne ✅ — ID: " + id);
+  }
+  async function loadFromCloud() {
+    if (!supabase) { setCloudStatus("Config Supabase manquante (.env)"); return; }
+    if (!planId) { setCloudStatus("Renseigne un ID de planning"); return; }
+    setCloudStatus("Chargement…");
+    const { data: rows, error } = await supabase.from("plans").select("content").eq("id", planId).limit(1);
+    if (error) { setCloudStatus("Erreur: " + error.message); return; }
+    if (!rows || rows.length === 0) { setCloudStatus("Aucun planning trouvé"); return; }
+    const content = rows[0].content;
+    setImamName(content.imamName ?? ""); setIsEte(content.isEte ?? true);
+    setStart(content.start ?? start); setEnd(content.end ?? end);
+    setInterval(content.interval ?? interval); setData(content.data ?? {});
+    setDefaultColor(content.defaultColor ?? "red"); setLockDefaultColor(content.lockDefaultColor ?? false);
+    setCloudStatus("Chargé depuis le cloud ✅");
+  }
+
+  /* Étiquettes rapides */
+  function applyQuickLabel(label: "Fajr"|"Dhuhr"|"Asr"|"Maghrib"|"Isha"|"Jumu'a") {
+    if (!activeCell) return;
+    const startM = toMinutes(activeCell.time);
+    const endM = startM + 30; // par défaut 30 min
+    const txt = `${label}\n${toHHMM(startM)}–${toHHMM(endM)}`;
+    setCellText(txt);
+    setCellColor("red");
+  }
+
+  /* ---------- Rendu ---------- */
+  return (
+    <div className="min-h-screen bg-slate-50 p-3 md:p-6">
+      <div className="max-w-7xl mx-auto space-y-3 md:space-y-4">
+
+        {/* Header */}
+        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h1 className="text-xl md:text-3xl font-bold tracking-tight">
+              Planning hebdomadaire — {imamName || "Imam"}
+            </h1>
+            <p className="text-slate-600 text-sm md:text-base">
+              7j/7 • {isEte ? "Été" : "Hiver"} • {start} → {end} • Pas de {interval} min
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 md:gap-3">
+            <button onClick={loadLocal} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Upload className="h-4 w-4 mr-2" />Charger</button>
+            <button onClick={saveLocal} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Save className="h-4 w-4 mr-2" />Sauvegarder</button>
+            <button onClick={exportJSON} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Download className="h-4 w-4 mr-2" />Exporter JSON</button>
+            <button onClick={importJSON} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Upload className="h-4 w-4 mr-2" />Importer JSON</button>
+            <button onClick={exportCSV} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Download className="h-4 w-4 mr-2" />Exporter CSV</button>
+            <button onClick={printView} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Printer className="h-4 w-4 mr-2" />Imprimer</button>
+          </div>
+        </div>
+
+        {/* Légende + couleur par défaut */}
+        <div className="bg-white border rounded-2xl shadow-sm p-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm font-semibold">Légende :</span>
+            <LegendItem color="red"    label="Prières" />
+            <LegendItem color="blue"   label="Cours" />
+            <LegendItem color="green"  label="Rendez-vous" />
+            <LegendItem color="yellow" label="Administration" />
+            <LegendItem color="purple" label="Jeunes / Mosquée" />
+            <LegendItem color="gray"   label="Divers" />
+            <LegendItem color="orange" label="Communication" />
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="text-sm">Couleur par défaut :</span>
+            {COLOR_PALETTE.filter(c=>c.value!=="").map(c => (
+              <button key={c.value}
+                onClick={()=> setDefaultColor(c.value)}
+                className={"px-2 py-1 rounded border text-xs inline-flex items-center gap-2 " + (defaultColor===c.value ? "border-black" : "")}>
+                <span className="inline-block w-3 h-3 rounded-full" style={{ backgroundColor: SWATCH[c.value] }}></span>
+                {c.name}
+              </button>
+            ))}
+            <label className="ml-2 text-sm inline-flex items-center gap-2">
+              <input type="checkbox" checked={lockDefaultColor} onChange={(e)=>setLockDefaultColor(e.target.checked)} />
+              Verrouiller sur nouvelles cases
+            </label>
+          </div>
+        </div>
+
+        {/* Paramètres */}
+        <div className="bg-white border rounded-2xl shadow-sm">
+          <div className="px-4 py-3 border-b flex items-center gap-2 font-semibold">
+            <CalendarIcon className="h-5 w-5" /> Paramètres
+          </div>
+          <div className="p-4 grid md:grid-cols-4 gap-4">
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Nom de l&apos;imam</label>
+              <input value={imamName} onChange={(e) => setImamName(e.target.value)} className="w-full px-3 py-2 rounded-lg border shadow-sm text-sm" />
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Saison</label>
+              <div className="flex items-center gap-3 rounded-2xl border p-2">
+                <Sun className={`h-5 w-5 ${isEte ? "" : "opacity-40"}`} />
+                <label className="inline-flex items-center cursor-pointer select-none">
+                  <input type="checkbox" checked={isEte} onChange={(e)=>setIsEte(e.target.checked)} className="sr-only" />
+                  <span className="relative w-12 h-6 bg-slate-300 rounded-full">
+                    <span className={"absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition " + (isEte ? "translate-x-6" : "")}></span>
+                  </span>
+                  <span className="ml-2 text-sm text-slate-600">{isEte ? "Été (04:00–22:30)" : "Hiver (05:00–21:30)"}</span>
+                </label>
+                <Moon className={`h-5 w-5 ${!isEte ? "" : "opacity-40"}`} />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Début</label>
+              <input type="time" value={start} onChange={(e)=>setStart(e.target.value)} step={300} className="w-full px-3 py-2 rounded-lg border shadow-sm text-sm" />
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Fin</label>
+              <input type="time" value={end} onChange={(e)=>setEnd(e.target.value)} step={300} className="w-full px-3 py-2 rounded-lg border shadow-sm text-sm" />
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium inline-flex items-center gap-2"><Clock className="h-4 w-4" /> Pas (minutes)</label>
+              <select value={String(interval)} onChange={(e)=>setInterval(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border shadow-sm text-sm">
+                <option value="15">15</option><option value="30">30</option><option value="60">60</option>
+              </select>
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium inline-flex items-center gap-2"><Smartphone className="h-4 w-4" /> Mode mobile simplifié</label>
+              <label className="inline-flex items-center cursor-pointer select-none">
+                <input type="checkbox" checked={isMobileView} onChange={(e)=>setIsMobileView(e.target.checked)} className="sr-only" />
+                <span className="relative w-12 h-6 bg-slate-300 rounded-full">
+                  <span className={"absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition " + (isMobileView ? "translate-x-6" : "")}></span>
+                </span>
+                <span className="ml-2 text-sm text-slate-600">{isMobileView ? "Activé" : "Désactivé"}</span>
+              </label>
+              {isMobileView && (
+                <select value={dayMobile} onChange={(e)=>setDayMobile(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border shadow-sm text-sm">
+                  {DAYS.map((d,i)=>(<option key={d} value={i}>{d}</option>))}
+                </select>
+              )}
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Couleur auto pour les prières</label>
+              <label className="inline-flex items-center cursor-pointer select-none">
+                <input type="checkbox" checked={autoPrayerRed} onChange={(e)=>setAutoPrayerRed(e.target.checked)} className="sr-only" />
+                <span className="relative w-12 h-6 bg-slate-300 rounded-full">
+                  <span className={"absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition " + (autoPrayerRed ? "translate-x-6" : "")}></span>
+                </span>
+                <span className="ml-2 text-sm text-slate-600">{autoPrayerRed ? "Activé" : "Désactivé"}</span>
+              </label>
+              <div className="text-xs text-slate-500">Choisis aussi une couleur par défaut ci-dessus.</div>
+            </div>
+
+            {/* Cloud (optionnel) */}
+            <div className="space-y-2 md:col-span-2">
+              <label className="text-sm font-medium inline-flex items-center gap-2"><Share2 className="h-4 w-4" /> Partage en ligne (Supabase)</label>
+              <div className="flex gap-2">
+                <input placeholder="ID du planning (laisser vide pour en créer un)" value={planId} onChange={(e)=>setPlanId(e.target.value)} className="flex-1 px-3 py-2 rounded-lg border shadow-sm text-sm" />
+                <button onClick={saveToCloud} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-sm"><CloudUpload className="h-4 w-4 mr-2" />Publier</button>
+                <button onClick={loadFromCloud} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-sm"><CloudDownload className="h-4 w-4 mr-2" />Charger</button>
+              </div>
+              <div className="text-xs text-slate-600">{cloudStatus}</div>
+              <div className="text-xs text-slate-600">Astuce : pour ouvrir dans un autre onglet, utilise la <b>même URL</b> (même port) ou Exporter/Importer JSON.</div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-sm font-medium">Actions générales</label>
+              <div className="flex flex-wrap gap-2">
+                <button onClick={clearAll} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-sm text-red-600 border-red-200"><Trash2 className="h-4 w-4 mr-2" />Tout vider</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Grille ou mobile */}
+        {!isMobileView ? (
+          <div
+			className="grid gap-2 print:gap-1"
+			style={{ gridTemplateColumns: "100px 0.4fr 1fr 1fr 1fr 1fr 1fr 0.4fr" }}
+          >
+            <div className="p-2 text-xs md:text-sm font-medium text-slate-500">Heures</div>
+            {DAYS.map((d, di) => (
+              <div key={d} className="p-2 text-xs md:text-sm font-semibold text-slate-700 flex items-center justify-between">
+                {/* Titre du jour – sans badge "Repos" pour gagner de la place */}
+                <span>{d}</span>
+
+                {/* Actions : masquées pour les jours de repos */}
+                {!isRestDay(di) ? (
+                  <div className="flex gap-1">
+                    {/* Dupliquer = icône "deux carrés" */}
+                    <button
+                      onClick={() => duplicateDay(di, (di+1)%7)}
+                      className="h-7 w-8 inline-flex items-center justify-center rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs"
+                      title="Dupliquer vers le jour suivant"
+                    >
+                      <Copy className="h-4 w-4" />
+                    </button>
+                    {/* Vider */}
+                    <button
+                      onClick={() => clearDay(di)}
+                      className="h-7 w-8 inline-flex items-center justify-center rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs"
+                      title="Vider la journée"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <div />
+                )}
+              </div>
+            ))}
+            {/* heures */}
+            <div className="space-y-1">
+              {times.map((t) => (
+                <div key={t} className="text-[11px] md:text-xs text-slate-500 h-14 flex items-start justify-end pr-2 pt-2 print:h-10">{t}</div>
+              ))}
+            </div>
+            {/* jours */}
+            {DAYS.map((d, di) => (
+              <div key={d} className="space-y-1">
+                {isRestDay(di) ? (
+                  <div
+                    className="rounded-2xl border bg-slate-50 text-slate-500 text-sm flex items-center justify-center"
+                    style={{
+                      minHeight: `${times.length * 56 + (times.length - 1) * 4}px`,
+                      borderColor: "#e5e7eb",
+                    }}
+                    title={`${d} — Repos`}
+                  >
+                    Repos
+                  </div>
+                ) : (
+                  times.map((t) => {
+                    const cell = data?.[di]?.[t];
+                    return (
+                      <div
+                        key={t}
+                        className={baseCellClass(!!cell?.text)}
+                        style={cellStyle(cell)}
+                        onClick={() => openCell(di, t)}
+                        title={`${d} ${t}`}
+                      >
+                        {cell?.text ? <div className="h-full whitespace-pre-wrap leading-snug">{cell.text}</div> : <span className="text-slate-300">—</span>}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <div className="text-sm font-semibold">{DAYS[dayMobile]}</div>
+              <div className="flex gap-2">
+                <button onClick={()=> setDayMobile((dayMobile+6)%7)} className="px-2 py-1 rounded border text-xs">◀</button>
+                <button onClick={()=> setDayMobile((dayMobile+1)%7)} className="px-2 py-1 rounded border text-xs">▶</button>
+              </div>
+            </div>
+
+            {isRestDay(dayMobile) ? (
+              <div
+                className="rounded-2xl border bg-slate-50 text-slate-500 text-sm flex items-center justify-center py-10"
+                style={{ borderColor: "#e5e7eb" }}
+              >
+                Repos
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2">
+                {times.map((t)=> {
+                  const cell = data?.[dayMobile]?.[t];
+                  return (
+                    <div key={t} className="grid grid-cols-[80px,1fr] gap-2 items-start">
+                      <div className="text-xs text-slate-500 pt-2">{t}</div>
+                      <div
+                        className={baseCellClass(!!cell?.text)}
+                        style={cellStyle(cell)}
+                        onClick={()=> openCell(dayMobile, t)}
+                      >
+                        {cell?.text ? <div className="whitespace-pre-wrap leading-snug">{cell.text}</div> : <span className="text-slate-300">—</span>}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Éditeur de cellule */}
+        {activeCell && (
+          <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+            <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-4 mx-4">
+              <div className="mb-2">
+                <div className="text-lg font-semibold">Modifier — {DAYS[activeCell.day]} {activeCell.time}</div>
+                <div className="text-sm text-slate-500">Entrez l&apos;activité, choisissez une couleur ou utilisez une étiquette rapide.</div>
+              </div>
+
+              {/* Étiquettes rapides */}
+              <div className="flex flex-wrap gap-2 mb-2">
+                {["Fajr","Dhuhr","Asr","Maghrib","Isha","Jumu'a"].map(lbl => (
+                  <button key={lbl} onClick={()=>applyQuickLabel(lbl as any)} className="px-2 py-1 rounded border text-xs">
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-sm font-medium">Texte</label>
+                <textarea
+                  className="w-full h-36 px-3 py-2 rounded-lg border shadow-sm text-sm"
+                  value={cellText}
+                  onChange={(e)=>setCellText(e.target.value)}
+                  placeholder={"Ex.: Prière du Fajr\n05:30–06:00"}
+                />
+              </div>
+
+              <div className="space-y-2 mt-2">
+                <label className="text-sm font-medium">Couleur</label>
+                <div className="flex flex-wrap gap-2">
+                  {COLOR_PALETTE.map(c => (
+                    <button
+                      key={c.value || 'none'}
+                      type="button"
+                      onClick={() => setCellColor(c.value)}
+                      className={"px-3 py-1 rounded-full border text-xs inline-flex items-center gap-2 " + (cellColor === c.value ? "border-black" : "")}
+                    >
+                      <span className="inline-block w-3 h-3 rounded-full" style={{ backgroundColor: SWATCH[c.value] || "#e2e8f0" }}></span>
+                      {c.name}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Astuce : si “Couleur auto pour les prières” est activé, Fajr / Dhuhr / Asr / Maghrib / Isha / Jumu‘a passent <b>en rouge</b> automatiquement.
+                </div>
+              </div>
+
+              <div className="mt-4 flex justify-end gap-2">
+                <button onClick={() => { setActiveCell(null); setCellText(""); setCellColor(""); }} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-sm">Annuler</button>
+                <button onClick={saveCell} className="inline-flex items-center px-3 py-2 rounded-lg border bg-blue-600 text-white hover:bg-blue-700 shadow-sm text-sm">Enregistrer</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="text-center text-[11px] md:text-xs text-slate-500 py-6 print:hidden">
+          Fait avec ❤️ — Planning Imam • Local + Cloud (Supabase)
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* Petit composant pour la légende */
+function LegendItem({ color, label }: { color: keyof typeof SWATCH; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-2 text-sm">
+      <span className="w-3 h-3 rounded" style={{ backgroundColor: SWATCH[color] }}></span>
+      {label}
+    </span>
+  );
+}

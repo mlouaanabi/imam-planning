@@ -1,0 +1,6 @@
+/* src/index.css */
+@import "tailwindcss";
+
+/* tes styles globaux */
+html, body, #root { height: 100%; }
+
