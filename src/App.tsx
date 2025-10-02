@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState, useCallback } from "react";
 import {
   Download, Save, Calendar as CalendarIcon, Trash2, Printer, Upload,
   Sun, Moon, Copy, Clock, Share2, CloudUpload, CloudDownload, Smartphone
@@ -565,14 +565,28 @@ export default function App() {
     setCellColor("red");
   }
 // === Fonctions Cloud Supabase ===
-async function saveCloud() {
+
+
+// === Fonctions Cloud Supabase (au sein du composant) ===
+const saveCloud = useCallback(async () => {
   if (!publicId || !editId) {
     alert("⚠️ Aucun ID Supabase configuré. Remplis les champs ID public et Secret d’édition.");
     return;
   }
 
   try {
-    const payload = JSON.stringify({ data, meta: { imamName, lastUpdated: new Date().toISOString() } });
+    // On sauvegarde toutes les semaines + quelques infos utiles
+    const payload = JSON.stringify({
+      weeks,
+      settings: {
+        imamName,
+        isEte,
+        start,
+        end,
+        interval,
+      },
+      meta: { lastUpdated: new Date().toISOString() },
+    });
 
     const { error } = await supabase
       .from("plans")
@@ -582,17 +596,15 @@ async function saveCloud() {
 
     if (error) throw error;
 
-    alert("✅ Planning exporté vers le Cloud avec succès !");
-    console.log("Cloud export success");
-	setLastUpdated(new Date().toLocaleString());
-
+    setLastUpdated(new Date().toLocaleString());
+    alert("✅ Planning exporté vers le Cloud !");
   } catch (err) {
     console.error("Erreur Cloud export:", err);
     alert("❌ Erreur lors de l’export Cloud !");
   }
-}
+}, [weeks, imamName, isEte, start, end, interval, publicId, editId]);
 
-async function loadCloud() {
+const loadCloud = useCallback(async () => {
   if (!publicId) {
     alert("⚠️ Aucun ID Supabase configuré. Remplis le champ ID public.");
     return;
@@ -606,28 +618,37 @@ async function loadCloud() {
       .single();
 
     if (error) throw error;
-
-    if (!record || !record.content) {
+    if (!record?.content) {
       alert("❌ Aucun contenu trouvé sur le Cloud !");
       return;
     }
 
-    const parsed = JSON.parse(record.content);
-    if (parsed.data) {
-      setData(parsed.data);
-      alert("✅ Planning importé depuis le Cloud !");
+    const parsed: any = JSON.parse(record.content);
+
+    // Cas 1 : nouvelle structure → on a directement "weeks"
+    if (parsed?.weeks) {
+      setWeeks(parsed.weeks);
+    }
+    // Cas 2 : ancien export (compat) → seulement "data" : on l’injecte dans la semaine courante
+    else if (parsed?.data) {
+      setWeeks(prev => {
+        const copy = [...prev];
+        const current = copy[weekIndex] ?? { label: "Semaine A", data: {} };
+        copy[weekIndex] = { ...current, data: parsed.data };
+        return copy;
+      });
     }
 
-    console.log("Cloud import success");
-	if (record?.updated_at) {
-  setLastUpdated(new Date(record.updated_at).toLocaleString());
-}
+    if (record?.updated_at) {
+      setLastUpdated(new Date(record.updated_at).toLocaleString());
+    }
 
+    alert("✅ Planning importé depuis le Cloud !");
   } catch (err) {
     console.error("Erreur Cloud import:", err);
     alert("❌ Erreur lors de l’import Cloud !");
   }
-}
+}, [publicId, weekIndex]);
 
   /* ---------- Rendu ---------- */
   return (
