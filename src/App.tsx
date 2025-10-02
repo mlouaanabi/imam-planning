@@ -163,6 +163,7 @@ export default function App() {
   const [start, setStart] = useState(DEFAULTS.ete.start);
   const [end, setEnd] = useState(DEFAULTS.ete.end);
   const [interval, setInterval] = useState(30);
+  const [lastUpdated, setLastUpdated] = useState<string>("");
 
   // --- Multi-semaines ---
   const [weeks, setWeeks] = useState<Week[]>([{ label: "Semaine A", data: {} }]);
@@ -563,6 +564,70 @@ export default function App() {
     setCellText(txt);
     setCellColor("red");
   }
+// === Fonctions Cloud Supabase ===
+async function saveCloud() {
+  if (!publicId || !editId) {
+    alert("⚠️ Aucun ID Supabase configuré. Remplis les champs ID public et Secret d’édition.");
+    return;
+  }
+
+  try {
+    const payload = JSON.stringify({ data, meta: { imamName, lastUpdated: new Date().toISOString() } });
+
+    const { error } = await supabase
+      .from("plans")
+      .update({ content: payload, updated_at: new Date().toISOString() })
+      .eq("id", publicId)
+      .eq("edit_id", editId);
+
+    if (error) throw error;
+
+    alert("✅ Planning exporté vers le Cloud avec succès !");
+    console.log("Cloud export success");
+	setLastUpdated(new Date().toLocaleString());
+
+  } catch (err) {
+    console.error("Erreur Cloud export:", err);
+    alert("❌ Erreur lors de l’export Cloud !");
+  }
+}
+
+async function loadCloud() {
+  if (!publicId) {
+    alert("⚠️ Aucun ID Supabase configuré. Remplis le champ ID public.");
+    return;
+  }
+
+  try {
+    const { data: record, error } = await supabase
+      .from("plans")
+      .select("content, updated_at")
+      .eq("id", publicId)
+      .single();
+
+    if (error) throw error;
+
+    if (!record || !record.content) {
+      alert("❌ Aucun contenu trouvé sur le Cloud !");
+      return;
+    }
+
+    const parsed = JSON.parse(record.content);
+    if (parsed.data) {
+      setData(parsed.data);
+      alert("✅ Planning importé depuis le Cloud !");
+    }
+
+    console.log("Cloud import success");
+	if (record?.updated_at) {
+  setLastUpdated(new Date(record.updated_at).toLocaleString());
+}
+
+  } catch (err) {
+    console.error("Erreur Cloud import:", err);
+    alert("❌ Erreur lors de l’import Cloud !");
+  }
+}
 
   /* ---------- Rendu ---------- */
   return (
@@ -620,9 +685,30 @@ export default function App() {
             <button onClick={saveLocal} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Save className="h-4 w-4 mr-2" />Sauvegarder</button>
             <button onClick={exportJSON} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Download className="h-4 w-4 mr-2" />Exporter JSON</button>
             <button onClick={importJSON} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Upload className="h-4 w-4 mr-2" />Importer JSON</button>
-            <button onClick={exportCSV} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Download className="h-4 w-4 mr-2" />Exporter CSV</button>
+            {/* === Importer / Exporter Cloud === */}
+			<button
+			onClick={loadCloud}
+			className="inline-flex items-center justify-center gap-2 rounded-md bg-red-600 px-4 py-2 text-white hover:bg-red-700"
+			title="Importer depuis le cloud (Supabase)"
+			>
+				🔴 Importer Cloud
+			</button>
+
+			<button
+			onClick={saveCloud}
+			className="inline-flex items-center justify-center gap-2 rounded-md bg-green-600 px-4 py-2 text-white hover:bg-green-700"
+				title="Exporter vers le cloud (Supabase)"
+				>
+				🟢 Exporter Cloud
+			</button>
+
+			<button onClick={exportCSV} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Download className="h-4 w-4 mr-2" />Exporter CSV</button>
             <button onClick={exportICS} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm">Exporter ICS</button>
             <button onClick={printView} className="inline-flex items-center px-3 py-2 rounded-lg border bg-white hover:bg-slate-50 shadow-sm text-xs md:text-sm"><Printer className="h-4 w-4 mr-2" />Imprimer</button>
+			{/* Affichage de la dernière mise à jour */}
+			<div className="ml-auto text-xs text-slate-500">
+				{lastUpdated ? `Dernière mise à jour : ${lastUpdated}` : "—"}
+				</div>
           </div>
         </div>
 
