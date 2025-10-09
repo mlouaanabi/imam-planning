@@ -739,11 +739,11 @@ const loadCloud = useCallback(async () => {
             <span className="text-sm font-semibold">Légende :</span>
             <LegendItem color="red"    label="Prières" />
             <LegendItem color="blue"   label="Cours" />
-            <LegendItem color="green"  label="Rendez-vous" />
-            <LegendItem color="yellow" label="Administration" />
-            <LegendItem color="purple" label="Jeunes / Mosquée" />
+            <LegendItem color="green"  label="Conférence" />
+            <LegendItem color="yellow" label="Tybian" />
+            <LegendItem color="purple" label="RDV/Conversions" />
             <LegendItem color="gray"   label="Divers" />
-            <LegendItem color="orange" label="Communication" />
+            <LegendItem color="orange" label="Interventions" />
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <span className="text-sm">Couleur par défaut :</span>
@@ -909,6 +909,7 @@ const loadCloud = useCallback(async () => {
             </div>
 
             {/* Gestion des étiquettes paramétrables */}
+			{false && (
             <div className="md:col-span-4 bg-slate-50 rounded-xl p-3 border">
               <div className="font-semibold mb-2">Étiquettes paramétrables</div>
 
@@ -926,7 +927,7 @@ const loadCloud = useCallback(async () => {
                   </div>
                 ))}
               </div>
-
+				
               <QuickLabelForm
                 value={editingQL}
                 onCancel={() => setEditingQL(null)}
@@ -936,7 +937,7 @@ const loadCloud = useCallback(async () => {
                 }}
               />
             </div>
-
+             )}
             <div className="space-y-2">
               <label className="text-sm font-medium">Actions générales</label>
               <div className="flex flex-wrap gap-2">
